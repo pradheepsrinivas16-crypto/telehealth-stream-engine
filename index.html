@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Production Telehealth Portal</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <style>
+        @keyframes pulse-red {
+            0%, 100% { background-color: #ef4444; }
+            50% { background-color: #b91c1c; }
+        }
+        .critical-alert { animation: pulse-red 1s infinite; color: white !important; }
+    </style>
+</head>
+<body class="bg-gray-900 text-gray-100 min-h-screen p-8">
+    <div class="max-w-6xl mx-auto space-y-8">
+        <header class="flex justify-between items-center border-b border-gray-800 pb-4">
+            <h1 class="text-3xl font-bold text-emerald-400">🏥 Core Telehealth Operations Center</h1>
+            <div id="status" class="px-3 py-1 rounded-full text-sm bg-red-900 text-red-300">Connecting...</div>
+        </header>
+
+        <!-- Main Live Stream Grid -->
+        <div id="patient-grid" class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6"></div>
+
+        <!-- Historic Analytics Section (Pulls directly from SQLite REST API) -->
+        <div id="analytics-section" class="bg-gray-800 border border-gray-700 rounded-xl p-6 hidden">
+            <h3 id="chart-title" class="text-xl font-bold mb-4 text-emerald-400">Patient Analytics Trend</h3>
+            <div class="h-64 relative">
+                <canvas id="historyChart"></canvas>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        const grid = document.getElementById('patient-grid');
+        const statusBadge = document.getElementById('status');
+        const analyticsSection = document.getElementById('analytics-section');
+        const chartTitle = document.getElementById('chart-title');
+        
+        const patientData = {};
+        let activeChartPatientId = null;
+        let chartInstance = null;
+
+        const ws = new WebSocket('ws://127.0.0.1:8080/ws/dashboard');
+
+        ws.onopen = () => {
+            statusBadge.textContent = "Live System Link Active";
+            statusBadge.className = "px-3 py-1 rounded-full text-sm bg-emerald-900 text-emerald-300";
+        };
+
+        ws.onmessage = (event) => {
+            const data = JSON.parse(event.data);
+            patientData[data.patient_id] = data;
+            renderCards();
+            if(activeChartPatientId === data.patient_id) {
+                updateLiveChart();
+            }
+        };
+
+        function renderCards() {
+            grid.innerHTML = '';
+            const sortedPatients = Object.keys(patientData).sort((a, b) => patientData[b].is_critical - patientData[a].is_critical);
+
+            sortedPatients.forEach(id => {
+                const patient = patientData[id];
+                const card = document.createElement('div');
+                card.onclick = () => openAnalytics(id);
+                card.className = `p-6 rounded-xl border border-gray-800 cursor-pointer hover:border-emerald-500 transition-all duration-200 ${
+                    patient.is_critical ? 'critical-alert shadow-2xl scale-105' : 'bg-gray-800'
+                }`;
+
+                card.innerHTML = `
+                    <div class="flex justify-between items-center mb-4">
+                        <span class="font-mono text-sm tracking-wider opacity-75">${id}</span>
+                        <span class="text-xs px-2 py-0.5 rounded ${patient.is_critical ? 'bg-black bg-opacity-40' : 'bg-gray-700 text-emerald-400'}">
+                            ${patient.is_critical ? '🚨 CRITICAL' : '✓ STABLE'}
+                        </span>
+                    </div>
+                    <div class="space-y-2">
+                        <div class="flex justify-between"><span class="opacity-70">Heart Rate:</span><span class="text-xl font-bold">${patient.heart_rate} BPM</span></div>
+                        <div class="flex justify-between"><span class="opacity-70">Oxygen SpO2:</span><span class="text-xl font-bold">${patient.spo2}%</span></div>
+                    </div>
+                    <div class="mt-4 pt-2 border-t border-gray-700 border-opacity-30 text-center text-xs text-blue-400 font-medium">Click to view DB history graphs →</div>
+                `;
+                grid.appendChild(card);
+            });
+        }
+
+        async function openAnalytics(patientId) {
+            activeChartPatientId = patientId;
+            analyticsSection.classList.remove('hidden');
+            chartTitle.textContent = `Vitals History Graph Log: ${patientId} (Queried from Database)`;
+            
+            const response = await fetch(`http://127.0.0.1:8080/api/patients/${patientId}/history`);
+            const result = await response.json();
+            
+            const labels = result.history.map(h => h.timestamp.split(' ')[1]);
+            const hrData = result.history.map(h => h.heart_rate);
+            const spo2Data = result.history.map(h => h.spo2);
+
+            if(chartInstance) chartInstance.destroy();
+
+            const ctx = document.getElementById('historyChart').getContext('2d');
+            chartInstance = new Chart(ctx, {
+                type: 'line',
+                data: {
+                    labels: labels,
+                    datasets: [
+                        { label: 'Heart Rate (BPM)', data: hrData, borderColor: '#34d399', tension: 0.2, yAxisID: 'y' },
+                        { label: 'SpO2 (%)', data: spo2Data, borderColor: '#60a5fa', tension: 0.2, yAxisID: 'y1' }
+                    ]
+                },
+                options: {
+                    responsive: true,
+                    maintainAspectRatio: false,
+                    scales: {
+                        y: { type: 'linear', position: 'left', grid: { color: '#374151' } },
+                        y1: { type: 'linear', position: 'right', grid: { drawOnChartArea: false } }
+                    }
+                }
+            });
+        }
+
+        async function updateLiveChart() {
+            if(!chartInstance || !activeChartPatientId) return;
+            const response = await fetch(`http://127.0.0.1:8080/api/patients/${activeChartPatientId}/history`);
+            const result = await response.json();
+            
+            chartInstance.data.labels = result.history.map(h => h.timestamp.split(' ')[1]);
+            chartInstance.data.datasets[0].data = result.history.map(h => h.heart_rate);
+            chartInstance.data.datasets[1].data = result.history.map(h => h.spo2);
+            chartInstance.update('none'); 
+        }
+    </script>
+</body>
+</html>
